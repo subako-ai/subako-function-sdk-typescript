@@ -3,7 +3,7 @@ import "./host.js";
 import { beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { answer, serve, tool } from "../src/index.js";
+import { answer, event, serve, tool } from "../src/index.js";
 import { clearTimer, setTimer, tick } from "../src/loop.js";
 import { written } from "./host.js";
 
@@ -33,39 +33,67 @@ async function ask(
 const call = async (name: string, args: unknown) => (await ask("tools/call", { name, arguments: args })).result;
 
 beforeAll(() => {
-	serve([
-		tool({
-			name: "repo",
-			description: "A repository.",
-			input: z.object({ owner: z.string(), limit: z.number().int().max(50).default(10) }),
-			output: z.object({ owner: z.string(), limit: z.number() }),
-			run: ({ owner, limit }) => ({ owner, limit }),
-		}),
-		tool({
-			name: "plain",
-			description: "Takes a JSON Schema.",
-			input: { type: "object", properties: { q: { type: "string" } } },
-			run: (input) => `got ${String(input.q)}`,
-		}),
-		tool({ name: "boom", description: "Throws.", run: () => Promise.reject(new Error("GitHub is down")) }),
-		tool({
-			name: "wrong",
-			description: "Breaks its own output schema.",
-			output: z.object({ n: z.number() }),
-			run: () => ({ n: "one" }) as never,
-		}),
-		tool({
-			name: "chart",
-			description: "Shows an image.",
-			run: () => answer({ path: "/volume/tmp/chart.png" }).withImageFile("/volume/tmp/chart.png"),
-		}),
-		tool({
-			name: "slow",
-			description: "Waits on a timer.",
-			run: () => new Promise<{ waited: boolean }>((resolve) => setTimer(() => resolve({ waited: true }), 30, false)),
-		}),
-		tool({ name: "stuck", description: "Never settles.", run: () => new Promise<undefined>(() => {}) }),
-	]);
+	serve(
+		[
+			tool({
+				name: "repo",
+				description: "A repository.",
+				input: z.object({ owner: z.string(), limit: z.number().int().max(50).default(10) }),
+				output: z.object({ owner: z.string(), limit: z.number() }),
+				run: ({ owner, limit }) => ({ owner, limit }),
+			}),
+			tool({
+				name: "plain",
+				description: "Takes a JSON Schema.",
+				input: { type: "object", properties: { q: { type: "string" } } },
+				run: (input) => `got ${String(input.q)}`,
+			}),
+			tool({ name: "boom", description: "Throws.", run: () => Promise.reject(new Error("GitHub is down")) }),
+			tool({
+				name: "wrong",
+				description: "Breaks its own output schema.",
+				output: z.object({ n: z.number() }),
+				run: () => ({ n: "one" }) as never,
+			}),
+			tool({
+				name: "chart",
+				description: "Shows an image.",
+				run: () => answer({ path: "/volume/tmp/chart.png" }).withImageFile("/volume/tmp/chart.png"),
+			}),
+			tool({
+				name: "slow",
+				description: "Waits on a timer.",
+				run: () => new Promise<{ waited: boolean }>((resolve) => setTimer(() => resolve({ waited: true }), 30, false)),
+			}),
+			tool({ name: "stuck", description: "Never settles.", run: () => new Promise<undefined>(() => {}) }),
+		],
+		{
+			events: [
+				event({
+					name: "issue.opened",
+					description: "A new issue is opened.",
+					input: z.object({ repo: z.string() }),
+					backoff: { firstMs: 120_000, longestMs: 3_600_000 },
+					start: async ({ repo }) => {
+						if (repo === "acme/gone") throw new Error("no such repository");
+						return "10";
+					},
+					poll: async (_, cursor) => ({
+						events: [
+							{ id: `issue-${Number(cursor) + 1}`, data: { number: Number(cursor) + 1 }, at: "2026-01-01T00:00:00Z" },
+						],
+						cursor: String(Number(cursor) + 1),
+					}),
+				}),
+				event({
+					name: "stuck",
+					description: "Never settles.",
+					start: () => new Promise<string>(() => {}),
+					poll: () => ({ events: [], cursor: "" }),
+				}),
+			],
+		},
+	);
 });
 
 describe("the protocol", () => {
@@ -73,7 +101,7 @@ describe("the protocol", () => {
 		const { result } = await ask("server/discover");
 		expect(result).toEqual({
 			supportedVersions: ["2026-07-28"],
-			capabilities: { tools: {} },
+			capabilities: { tools: {}, extensions: { "io.modelcontextprotocol/events": {} } },
 			resultType: "complete",
 			_meta: { "io.modelcontextprotocol/serverInfo": { name: "package", version: "0.0.0" } },
 		});
@@ -180,6 +208,78 @@ describe("a call", () => {
 			content: [{ type: "text", text: "unknown tool: nope" }],
 			isError: true,
 		});
+	});
+});
+
+describe("events", () => {
+	const meta = { "io.modelcontextprotocol/serverInfo": { name: "package", version: "0.0.0" } };
+
+	it("lists every event, all on the first page", async () => {
+		const { result } = await ask("events/list");
+		expect(result.events.map((e: { name: string }) => e.name)).toEqual(["issue.opened", "stuck"]);
+		expect(result.events[0]).toMatchObject({ delivery: ["poll"], inputSchema: { required: ["repo"] } });
+		expect((await ask("events/list", { cursor: "2" })).error.code).toBe(-32602);
+	});
+
+	it("starts a subscription with no cursor, then reports from the cursor it answered", async () => {
+		const started = await ask("events/poll", { name: "issue.opened", arguments: { repo: "acme/site" } });
+		expect(started.result).toEqual({
+			events: [],
+			cursor: "subako.cursor.v1;quiet=0:10",
+			hasMore: false,
+			truncated: false,
+			resultType: "complete",
+			_meta: meta,
+		});
+		const polled = await ask("events/poll", {
+			name: "issue.opened",
+			arguments: { repo: "acme/site" },
+			cursor: started.result.cursor,
+		});
+		expect(polled.result).toEqual({
+			events: [{ eventId: "issue-11", name: "issue.opened", timestamp: "2026-01-01T00:00:00Z", data: { number: 11 } }],
+			cursor: "subako.cursor.v1;quiet=0:11",
+			hasMore: false,
+			truncated: false,
+			resultType: "complete",
+			_meta: meta,
+		});
+	});
+
+	it("answers in the extension's codes", async () => {
+		const refused = async (params: Record<string, unknown>) => (await ask("events/poll", params)).error;
+		expect(await refused({ name: "issue.closed" })).toEqual({ code: -32023, message: "unknown event: issue.closed" });
+		expect((await refused({ name: "issue.opened", arguments: {} })).code).toBe(-32602);
+		expect(await refused({ name: "issue.opened", arguments: { repo: "acme/gone" } })).toEqual({
+			code: -32603,
+			message: "no such repository",
+		});
+		expect((await refused({ arguments: {} })).code).toBe(-32602);
+		expect((await refused({ name: "issue.opened", cursor: 3 })).code).toBe(-32602);
+	});
+
+	it("answers a poll nothing can settle with an error", async () => {
+		const before = written.length;
+		globalThis.__subako_deliver?.(
+			JSON.stringify({
+				jsonrpc: "2.0",
+				id: "stuck-poll",
+				method: "events/poll",
+				params: { name: "stuck", _meta: META },
+			}),
+		);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(tick()).toBe(0);
+		expect(JSON.parse(written[before]!)).toEqual({
+			jsonrpc: "2.0",
+			id: "stuck-poll",
+			error: { code: -32603, message: "stuck returned a promise that nothing can settle" },
+		});
+	});
+
+	it("refuses two events with one name", () => {
+		const e = event({ name: "same", description: "", start: () => "", poll: () => ({ events: [], cursor: "" }) });
+		expect(() => serve([], { events: [e, e] })).toThrow(/two events are named same/);
 	});
 });
 

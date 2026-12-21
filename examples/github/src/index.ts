@@ -1,7 +1,7 @@
 // A Subako function package that reads GitHub: a repository's stats, its open
-// issues, and an owner's avatar. Requests go through the worker, which
+// issues, and an owner's avatar, and tells a session when an issue is opened. Requests go through the worker, which
 // attaches a GitHub token when the agent's grant holds one.
-import { answer, http, serve, tool } from "@subako-ai/function-sdk";
+import { answer, event, http, serve, tool } from "@subako-ai/function-sdk";
 import { z } from "zod";
 
 /** The GitHub API's answer at `path`, or an error the model can act on. */
@@ -21,10 +21,12 @@ interface Repository {
 	html_url: string;
 }
 
-const repository = z.object({
+const REPOSITORY_FIELDS = {
 	owner: z.string().describe("the user or organization, e.g. microsoft"),
 	repo: z.string().describe("the repository name, e.g. typescript"),
-});
+};
+
+const repository = z.object(REPOSITORY_FIELDS);
 
 const repo = tool({
 	name: "repo",
@@ -108,4 +110,48 @@ const avatar = tool({
 	},
 });
 
-serve([repo, issues, avatar]);
+/**
+ * Issues opened in a repository: a subscription starts at the newest issue
+ * there is, and each poll reports those numbered past the cursor.
+ */
+const issueOpened = event({
+	name: "issue.opened",
+	description: "A new issue is opened in a GitHub repository.",
+	input: z.object(REPOSITORY_FIELDS),
+	// A quiet repository is polled every 2 minutes at first, then less often, up to hourly.
+	backoff: { firstMs: 2 * 60_000, longestMs: 60 * 60_000 },
+	start: async ({ owner, repo }) => String((await newestIssues(owner, repo))[0]?.number ?? 0),
+	poll: async ({ owner, repo }, cursor) => {
+		const since = Number(cursor);
+		// Oldest first, so the cursor moves past each one reported.
+		const opened = (await newestIssues(owner, repo)).filter((issue) => issue.number > since).reverse();
+		return {
+			events: opened.map((issue) => ({
+				id: `${owner}/${repo}#${issue.number}`,
+				data: { number: issue.number, title: issue.title, author: issue.user.login, url: issue.html_url },
+				at: issue.created_at,
+			})),
+			cursor: String(opened.at(-1)?.number ?? since),
+		};
+	},
+});
+
+/** The 20 issues most recently opened, newest first, without pull requests. */
+async function newestIssues(owner: string, repo: string): Promise<Issue[]> {
+	const query = new URLSearchParams({ state: "all", sort: "created", direction: "desc", per_page: "20" });
+	const listed = (await github(
+		`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues?${query}`,
+	)) as Issue[];
+	return listed.filter((issue) => issue.pull_request === undefined);
+}
+
+interface Issue {
+	number: number;
+	title: string;
+	user: { login: string };
+	html_url: string;
+	created_at?: string;
+	pull_request?: unknown;
+}
+
+serve([repo, issues, avatar], { events: [issueOpened] });
