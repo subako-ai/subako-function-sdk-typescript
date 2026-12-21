@@ -31,6 +31,7 @@ const FIXTURES = {
 			user: { login: "dev" },
 			comments: 3,
 			html_url: "https://github.com/microsoft/TypeScript/issues/2",
+			created_at: "2026-12-01T09:00:00Z",
 		},
 		{
 			number: 1,
@@ -154,6 +155,41 @@ describe.each(["github", "github-mcp"])("%s on the runtime", (example) => {
 		});
 		expect(answers[1]!.result.isError).toBe(true);
 		expect(http).toHaveLength(1);
+	});
+
+	it("offers its event, starts a subscription from now, and reports what was opened since", async () => {
+		const subscription = { name: "issue.opened", arguments: { owner: "microsoft", repo: "typescript" } };
+		const { answers, http } = await session(example, [
+			{ method: "server/discover" },
+			{ method: "events/list" },
+			{ method: "events/poll", params: subscription },
+			{ method: "events/poll", params: { ...subscription, cursor: "subako.cursor.v1;quiet=0:0" } },
+			{ method: "events/poll", params: { ...subscription, cursor: "subako.cursor.v1;quiet=0:2" } },
+		]);
+		expect(answers[0]!.result.capabilities.extensions).toEqual({ "io.modelcontextprotocol/events": {} });
+		expect(answers[1]!.result.events.map((e: { name: string }) => e.name)).toEqual(["issue.opened"]);
+		expect(answers[2]!.result).toMatchObject({ events: [], cursor: "subako.cursor.v1;quiet=0:2" });
+		expect(answers[3]!.result).toMatchObject({
+			events: [
+				{
+					eventId: "microsoft/typescript#2",
+					name: "issue.opened",
+					timestamp: "2026-12-01T09:00:00Z",
+					data: { number: 2, title: "a bug", author: "dev" },
+				},
+			],
+			cursor: "subako.cursor.v1;quiet=0:2",
+			hasMore: false,
+		});
+		expect(answers[4]!.result).toMatchObject({ events: [], cursor: "subako.cursor.v1;quiet=1:2", nextPollMs: 120_000 });
+		expect(http[0]!.url).toBe(
+			"https://api.github.com/repos/microsoft/typescript/issues?state=all&sort=created&direction=desc&per_page=20",
+		);
+	});
+
+	it("refuses a poll of an event it does not offer", async () => {
+		const { answers } = await session(example, [{ method: "events/poll", params: { name: "issue.closed" } }]);
+		expect(answers[0]!.error.code).toBe(-32023);
 	});
 
 	it("saves an avatar to the volume and shows it", async () => {
